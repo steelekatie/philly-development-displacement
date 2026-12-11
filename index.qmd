@@ -1,0 +1,1537 @@
+---
+title: "Development and displacement in Philadelphia"
+subtitle: "MUSA 5080 · Final project"
+author: "Katie Steele, Talyah Pierce, Maya Lis, and Yuqi Zhang"
+date: 2026-12-10
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: true
+    code-tools: true
+execute:
+  warning: false
+  message: false
+  freeze: false
+editor: 
+  markdown: 
+    wrap: 70
+---
+
+::: callout-note
+# Executive summary
+
+**What changes if the city adopts this model:** Every year, the city
+could get a map of the places where new construction is about to
+arrive and where current residents are most vulnerable to rising
+housing costs. Instead of directly responding to the places that rents
+and taxes have already gone up, agencies like the Division of Housing
+and Community Development could act a year ahead, by prioritizing
+city-owned vacant lots for affordable housing and directing housing
+investment to areas before pressure rises.
+
+**What we predict:** We rank every 1,000 × 1,000-foot grid cell in Philadelphia by its expected new construction permits for an unseen year (2026). We then overlay a
+displacement vulnerability score based on rental share, median income,
+population density, and the share of renters paying more than half
+their income on rent. Cells that are both in the top 10% of predicted
+development and in the top quarter of vulnerability are marked as priority areas.
+
+**How it works:** A Poisson regression trained on 2018–2022 and tested
+on 2023–2025, then refit on 2018-2025 to forecast 2026. The strongest early signal is zoning approvals for new development, which typically come before building permits. The model also uses prior-year permits in the cell, recent permits in neighboring cells, and recent home sales, company purchases, and quick resales.
+
+**How well it works:** The 10% of cells the model ranked highest
+captured 77% of all new construction permits in the test years, and 75% of permits issued so far in 2026, a year that we held out for evaluation. More
+importantly, in cells with no new construction in the previous three
+years, which are the hardest places to see coming, the top 10%
+captured 68% of new permits, compared with about 10% for a random
+guess. Simple rules like "use last year's count" can't predict these
+places at all.
+
+**Where to act first:** The 2026 forecast flags priority cells where
+high predicted development overlaps with high vulnerability, concentrated in North Philadelphia (North Central, Hartranft) and parts of West Philadelphia (Belmont, Haddington). For each, we identify nearby vacant properties as candidates for further City review, such as for affordable housing.
+
+**Limitations and safeguards:** The model predicts development
+pressure, not displacement itself. Permits don't tell us who actually moves
+out. It also undercounts total construction, so it should be used to rank places, not predict amounts, and it misses large one-off projects. Because a public map of "where development is coming" could attract speculators, we recommend the city use this tool
+internally to guide protections, rather than publish it as an
+investment guide.
+:::
+
+----------------------------------------------------------------------
+
+# Part 0: Setup
+
+```{r}
+#| label: p0-setup
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(tigris)
+library(spdep)
+library(patchwork)
+library(pROC)
+options(tigris_use_cache = TRUE, scipen = 999)
+
+crs_phl <- 2272     # Pennsylvania South State Plane, US feet
+
+#Sys.getenv("CENSUS_API_KEY") != ""   # should print TRUE
+```
+
+```{r}
+#| label: p0-helpers
+
+# Carto -> sf
+# pulled from assignment 4
+carto_get <- function(sql) {
+  url <- paste0("https://phl.carto.com/api/v2/sql?format=GeoJSON&q=", 
+                URLencode(sql))
+  st_read(url, quiet = TRUE)
+}
+
+# Error measures, 
+# from wk12
+mae  <- function(actual, predicted) mean(abs(actual - predicted))
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+
+# Share of all actual permits that land in the top X% of cells by prediction
+# from week 9 lab
+capture_top <- function(pred, actual, share) {
+  n_top <- ceiling(length(pred) * share)
+  top <- order(pred, decreasing = TRUE)[1:n_top]
+  sum(actual[top]) / sum(actual)
+}
+
+#  convert date strings -> Date format
+to_date <- function(x) {
+  as_date(substr(as.character(x), 1, 10))
+}
+
+# string patterns to check for in owner names
+# to categorize public vs private
+public_pattern  <- paste0("city of phila|philadelphia city|phila city|",
+                          "redevelopment auth|housing auth|phila housing|",
+                          "philadelphia housing|land bank|school district|",
+                          "commonwealth|septa|phila redevelop")
+
+private_pattern <- paste0("\\bllc\\b|l l c|\\blp\\b|\\binc\\b|\\bcorp|",
+                          "\\bco\\b|company|\\bltd\\b|partners|",
+                          "holdings|group|properties|realty|development|",
+                          "ventures|invest|capital|associates|enterprises|",
+                          "\\btrust\\b")
+```
+
+----------------------------------------------------------------------
+
+# Part 1: Pull data
+
+## 1A. Get boundaries and build fishnet
+
+We divide Philadelphia into 1000-foot square cells (4,225 cells
+total); this is our unit of analysis.
+
+```{r}
+#| label: p1a-fishnet
+
+# pull philly bounds
+philly <- places("PA", cb = TRUE, progress_bar = FALSE) %>%
+  filter(NAME == "Philadelphia") %>%
+  st_transform(crs_phl)
+
+fishnet <- st_make_grid(philly, cellsize = 1000, square = TRUE) %>%
+  st_sf() %>%
+  st_filter(philly) %>%
+  mutate(cell_id = row_number())
+
+centroids <- st_centroid(fishnet)
+nrow(fishnet) # 4225 cells of size 1k ft x 1k ft
+```
+
+## 1B. Pull new construction permits 2015–2025
+
+New construction permits are our outcome variable.
+
+```{r}
+#| label: p1b-permits
+
+# get shape, type, typeofwork, date
+# 2015 - 2025
+
+# Query and tagging logic written with Claude (Anthropic).
+# --- Pull new construction permits ---
+# This is your outcome: new construction permits per cell per year.
+# - 2015–2025, so 2018 (your choice of first training year) has 3 full years of history.
+# - Old system: one permit type, 'BP_NEWCNST'.
+# - New system (phased in 2018–2019): general 'Building' and 'Residential
+#   Building' types, so new construction has to be picked out by typeofwork.
+# - Pull both so the counts don't drop off when the city switched systems.
+permit_raw <- carto_get(
+  "SELECT the_geom, permittype, typeofwork, permitissuedate
+   FROM permits
+   WHERE permitissuedate >= '2015-01-01' AND permitissuedate < '2026-01-01'
+     AND (permittype = 'BP_NEWCNST'
+          OR (permittype IN ('Building', 'Residential Building')
+              AND typeofwork IN ('New Construction',
+                                 'New Construction (Stand Alone)',
+                                 'New Construction (Shell Only)')))")
+
+# --- Clean permits ---
+permit_pts <- permit_raw %>%
+  filter(!st_is_empty(.)) %>% # Drop permits with no location
+  st_transform(crs_phl) %>% # Match the CRS for the spatial join
+  mutate(year = year(to_date(permitissuedate)), # Year only
+         old_system = permittype == "BP_NEWCNST") # TRUE if recorded in the old system
+
+# How many permits had no location and were dropped?
+cat("Dropped for no geom:", nrow(permit_raw) - nrow(permit_pts))
+
+# Check permits per year by system: the counts should hand off smoothly from
+# old to new, with no gap or cliff at the switch.
+table(permit_pts$year, permit_pts$old_system)
+
+```
+
+## 1C. Pull deeds 2015–2025, tag home flips and private buyers
+
+Deeds will give our model market signals; we pull information for
+total property sales, purchases by companies, and "flips" (resales
+within 2 years of purchase).
+
+```{r}
+#| label: p1c-deeds
+
+# empty list to save pulled data
+deeds_raw <- NULL
+
+# loop thru each year to pull
+# Used Claude to write SQL query and help with wrangling questions
+for (yr in 2015:2025) {
+  sql <- paste0(
+    "SELECT the_geom, document_type, display_date, opa_account_num, grantees
+     FROM rtt_summary
+     WHERE display_date >= '", yr, "-01-01' AND display_date < '", yr + 1, "-01-01'
+       AND document_type = 'DEED'")
+  
+  yr_pull <- carto_get(sql) %>%
+    mutate(opa_account_num = as.character(opa_account_num),
+           display_date = as.character(display_date),
+           grantees = as.character(grantees))
+  
+   deeds_raw <- bind_rows(deeds_raw, yr_pull) # append this year to df
+}
+#class(deeds_raw) # check geom saved
+
+# tag sales w/ private buyers and/or flips (sold in two years)
+
+home_sales <- deeds_raw %>%
+  filter(!st_is_empty(.), 
+         !is.na(opa_account_num)) %>%
+  
+  st_transform(crs_phl) %>%
+  mutate(date = to_date(display_date),
+         year = year(date),
+         # owner type: assign public before company to avoid possible crossover
+         buyer_lower = str_to_lower(replace_na(grantees, "")),
+         buyer = case_when(
+           buyer_lower == "" ~ "unknown",
+           str_detect(buyer_lower, public_pattern) ~ "public",
+           str_detect(buyer_lower, private_pattern) ~ "company",
+           TRUE ~ "individual"#anything else call "individual"
+         )) %>% 
+  select(-buyer_lower) %>% # drop lowercase col
+  # flips
+  arrange(opa_account_num, date) %>%
+  group_by(opa_account_num) %>%
+  mutate(prev_date = lag(date),
+         flip = !is.na(prev_date) & 
+           as.numeric(date - prev_date) <= 730) %>% # sold in 2y
+  ungroup()
+```
+
+## 1D. Pull ACS 2015–2019 and neighborhoods
+
+The 2019 ACS 5-year helps us estimate who lives in each cell at the
+start of our study period. We ultimately use these demographics to
+evaluate our final model's fairness.
+
+```{r}
+#| label: p1d-acs
+#| output: false # silence
+
+acs19 <- get_acs(
+  geography = "tract", state = "PA", county = "Philadelphia",
+  # TODO: add more ACS vars in here?
+  variables = c(pop = "B01003_001",
+                occ_total = "B25003_001",
+                occ_renter = "B25003_003",
+                med_inc = "B19013_001",
+                race_total = "B03002_001",
+                white = "B03002_003",
+                black = "B03002_004"),
+  year = 2019, 
+  survey = "acs5", 
+  output = "wide", 
+  geometry = TRUE
+  ) %>%
+  
+  st_transform(crs_phl) %>%
+  mutate(renter_share = occ_renterE / occ_totalE,
+         white_share = whiteE / race_totalE,
+         black_share = blackE / race_totalE,
+         pop_dens = popE / (as.numeric(st_area(.)) / 5280^2)) #sqft -> sqmi
+
+hoods <- st_read("https://raw.githubusercontent.com/opendataphilly/odp-data-storage/master/philadelphia-neighborhoods/philadelphia-neighborhoods.geojson",
+  quiet = TRUE) %>%
+  st_transform(crs_phl) %>%
+  st_make_valid()
+```
+
+## 1E. Pull zoning permits
+
+To try to give the model an earlier signal of development, we also
+pull zoning approvals, because they often appear in the data before
+new construction permits.
+
+```{r}
+#| label: p1e-pull-zoning-permits
+# Zoning approvals
+# totry to give model earlier signal of new construction potential since these
+# likely come before new construction
+
+# Query and tagging logic written with Claude (Anthropic).
+## --- Pull zoning permits ---
+# - Start in 2015 so 2018 (the first training year) has 3 full years of history.
+# - End before 2026 to match the new construction pull.
+# - Old system types: 'ZP_ZON/USE', 'ZP_ZONING', 'ZP_ADMIN',
+# - New system type: 'Zoning' (phased in 2018-2019).
+# - Pull both so the counts don't drop off when the city switched systems.
+zoning_raw <- carto_get(
+  "SELECT the_geom, permittype, typeofwork, permitissuedate
+   FROM permits
+   WHERE permitissuedate >= '2015-01-01' AND permitissuedate < '2026-01-01'
+     AND permittype IN ('Zoning', 'ZP_ZON/USE', 'ZP_ZONING', 'ZP_ADMIN')")
+
+# --- Clean and keep only zoning for new development ---
+zoning_pts <- zoning_raw %>%
+  filter(!st_is_empty(.)) %>% # Drop permits with no location
+  st_transform(crs_phl) %>% # Match the fishnet CRS for the spatial join
+  mutate(year = year(to_date(permitissuedate)), # Year only, to match the panel
+         # case_when() checks conditions top to bottom; the first match wins.
+         type = case_when(
+           # Zoning for new development, old system.
+           # NEWCON = new construction, ADD = addition.
+           permittype %in% c("ZP_ZON/USE", "ZP_ZONING", "ZP_ADMIN") &
+             typeofwork %in% c("NEWCON", "ADD") ~ "zoning",
+           
+           # Zoning for new development, new system.
+           # Same idea, but the new system spells out the work type in words.
+           permittype == "Zoning" &
+             typeofwork %in% c("New construction, addition, GFA change",
+                               "Combined Lot Line Relocation and New Development") ~ "zoning",
+           
+           TRUE ~ "other" # Signs, fences, change of use, etc.
+         )) %>%
+  filter(type != "other") # Keep only zoning for new development
+
+# Check: no cliff at the system switch
+table(zoning_pts$year)
+
+```
+
+----------------------------------------------------------------------
+
+# Part 2: Build cell-year observation
+
+## 2A. Calculate counts by cell and year; build model panel; build lag variables
+
+Each row in our engineered dataset is a single 1000-ft cell in a
+single year. We further develop lag variables to record development
+trends in that cell in recent history.
+
+```{r}
+#| label: p2-unit-of-obs
+# pulled from wk12
+# give each point a cell id
+permits_with_cell <- permit_pts %>%
+  st_join(fishnet, join = st_within) %>% # find cell each permit falls in
+  st_drop_geometry() %>% 
+  filter(!is.na(cell_id)) # drop if not in fishnet for any reason
+
+sales_with_cell <- home_sales %>%
+  st_join(fishnet, join = st_within) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(cell_id))
+
+zoning_with_cell <- zoning_pts %>%
+  st_join(fishnet, join = st_within) %>% 
+  st_drop_geometry() %>% 
+  filter(!is.na(cell_id)) 
+
+# count permits w/in cells
+permit_counts <- permits_with_cell %>%
+  count(cell_id, year, name = "permits")
+
+sale_counts <- sales_with_cell %>%
+  group_by(cell_id, year) %>%
+  summarize(sales = n(),
+            company_buys = sum(buyer == "company"),
+            flips = sum(flip),
+            .groups = "drop")
+
+zoning_counts <- zoning_with_cell %>%
+  count(cell_id, year, name = "zoning")
+
+# build panel
+panel <- permit_counts %>%
+  full_join(sale_counts, by = c("cell_id", "year")) %>%
+  full_join(zoning_counts, by = c("cell_id", "year")) %>%
+  complete(cell_id = fishnet$cell_id,
+           year = 2015:2026,
+           fill = list(permits = 0, 
+                       sales = 0, 
+                       company_buys = 0, 
+                       flips = 0,
+                       zoning = 0))
+
+panel$permits[panel$year == 2026] <- NA # 2026 forecast year held out/outcome unknown
+#nrow(panel) # n cells x 12 years = 4425*12
+
+
+# TEMPORAL LAGS
+# in wk12 we did stationxhour, lagged the outcome (trip_count),
+# on e.g. lag3 = count 3 hours ago exactly
+
+panel <- panel %>%
+  arrange(cell_id, year) %>%
+  group_by(cell_id) %>%
+  mutate(
+    # permits in this cell last year
+    permits_lastyr = lag(permits, 1),
+    
+    # permits in previous 3 years (less sparse/noisy than 1y)
+    permits_last3yr = lag(permits, 1) + lag(permits, 2) + lag(permits, 3),
+    
+    # home_sales conditions over previous 3 years
+    # home sales, sales to companies, resales w/in 2 years
+    sales_last3yr = lag(sales, 1) + lag(sales, 2) + lag(sales, 3),
+    company_buys_last3yr = lag(company_buys, 1) + lag(company_buys, 2) + lag(company_buys, 3),
+    flips_last3yr = lag(flips, 1) + lag(flips, 2) + lag(flips, 3),
+    
+    # zoning
+    zoning_last3yr = lag(zoning, 1) + lag(zoning, 2) + lag(zoning, 3)
+  ) %>%
+  ungroup()
+
+```
+
+## 2B. Spatial features for each year
+
+The spatial lag measures recent construction in each cell's 8 nearest
+neighbors, since we expect this will be a strong signal for our model.
+
+```{r}
+#| label: p2-spatial-features
+
+#Nearby development: average recent permits in each cell's 8 nearest cells (spatial lag).
+# Also tested KNN here originally but it hurt models - removed to clean up code for submit
+
+# neighbor weights
+nb <- knn2nb(knearneigh(st_coordinates(centroids), k = 8))
+lw <- nb2listw(nb, style = "W")
+
+spatial <- NULL # init empty df
+for (y in 2018:2026) {
+  # one row per cell
+  this_yr <- panel %>% filter(year == y) %>% 
+    arrange(cell_id) # enforce standard sort
+
+  this_yr <- this_yr %>%
+    mutate(
+      # avg permits in past 3y in nearest cells
+      permits_nbr_avg_last3yr = lag.listw(lw, permits_last3yr)
+    ) %>%
+    select(cell_id, year, permits_nbr_avg_last3yr)
+
+  spatial <- bind_rows(spatial, this_yr) # append this year to df
+}
+
+```
+
+## 2C. ACS, neighborhood, and modeling table
+
+We combine everything into one table and split chronologically,
+training on 2018-2022, testing on 2023-2025, and holding out 2026 data
+for evaluation at the end of our project.
+
+```{r}
+#| label: p2-model-table
+
+# pulled from A3, A5
+cell_acs <- centroids %>%
+  # tract values for the tract each cell's center falls in
+  st_join(acs19 %>% select(renter_share, med_incE, white_share, 
+                           black_share, pop_dens),
+          join = st_within) %>%
+  
+  # neighborhood each cell's center falls in
+  st_join(hoods %>% select(MAPNAME), join = st_within) %>%
+  rename(med_inc = med_incE, nhood = MAPNAME)
+
+# check / print NAs to fill
+acs_cols <- c("renter_share", "med_inc", "white_share", 
+              "black_share", "pop_dens", "nhood")
+for (column in acs_cols) {
+  cat(column, ": ", sum(is.na(cell_acs[[column]])), 
+      " cells missing\n", sep = "")
+}
+
+# flag missing before fill
+cell_acs <- cell_acs %>%
+  mutate(no_residents = is.na(pop_dens) | pop_dens == 0)
+
+# ACS shares and income: fill with the median across cells
+for (column in c("renter_share", "med_inc", "white_share", "black_share")) {
+  is_missing <- is.na(cell_acs[[column]]) # which cells are missing
+  fill_med <- median(cell_acs[[column]], na.rm = TRUE) # median of the rest
+  cell_acs[[column]][is_missing] <- fill_med
+}
+
+# density NA = denom 0, nobody lives there
+cell_acs$pop_dens[is.na(cell_acs$pop_dens)] <- 0
+
+
+# Neighborhood assignment
+# neighborhood NA = get nearest one
+no_hood <- is.na(cell_acs$nhood)
+nearest_idx <- st_nearest_feature(cell_acs[no_hood, ], hoods)
+cell_acs$nhood[no_hood] <- hoods$MAPNAME[nearest_idx]
+
+# check again, all zeroes
+for (column in acs_cols) {
+  cat(column, ": ", sum(is.na(cell_acs[[column]])), 
+      " cells missing\n", sep = "")
+}
+
+cell_acs <- st_drop_geometry(cell_acs)
+
+# MODEL TABLE
+# 2015-2017 give history for the lags; 2018 is the first full /usable row
+# like in wk12 example (which was on week-to-week basis)
+
+model_panel <- panel %>%
+  # TODO check me: we lose some of the 2015-2017 data for training by dropping 
+  # here but i think we will see model gains w/ the added 3y history
+  filter(year >= 2018) %>%
+  left_join(spatial, by = c("cell_id", "year")) %>%
+  left_join(cell_acs, by = "cell_id")
+
+# split by time, fit on 2018-2022
+train <- model_panel %>% filter(year <= 2022) 
+# 2023-2025: evaluate, improve
+test  <- model_panel %>% filter(year >= 2023, year <= 2025) 
+# 2026: forecast year - incomplete reporting so far so not
+# including in test but use for current recommendations
+forecast <- model_panel %>% filter(year == 2026) 
+
+# check ns
+c(train = nrow(train), 
+  test = nrow(test), 
+  forecast = nrow(forecast))
+```
+
+----------------------------------------------------------------------
+
+# Part 3: EDA
+
+Most cells had no permits in any given year, but some have many, so
+our outcome is skewed and points to negative binomial or Poisson
+modeling.
+
+```{r}
+#| label: p3-eda
+
+# each row = one cell in one year
+# to see how the lags line up:
+model_panel %>%
+  filter(cell_id == 
+           model_panel$cell_id[which.max(model_panel$permits)]) %>%
+  select(cell_id, year, permits, 
+         permits_lastyr, permits_last3yr,
+         sales_last3yr, nhood)
+
+
+# neighborhoods with the most new construction permits
+model_panel %>%
+  filter(year <= 2024) %>%
+  group_by(nhood) %>%
+  summarize(permits = sum(permits)) %>%
+  arrange(desc(permits)) %>%
+  head(10)
+
+
+# ranges of the engineered features
+train %>%
+  select(permits_lastyr, permits_last3yr, 
+         sales_last3yr, company_buys_last3yr,
+         flips_last3yr, permits_nbr_avg_last3yr,
+         renter_share, med_inc, white_share, 
+         black_share, pop_dens) %>%
+  summary()
+
+
+## histogram of permits ##
+# removed extreme outliers 30 or over #
+
+histogram_permits <- model_panel %>%
+  filter(permits < 30, year < 2026) %>%
+ggplot( aes(x = permits)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    fill = "dodgerblue",      
+    color = "white",
+    binwidth = 1
+  ) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  geom_line(stat = "density", color = "black", linewidth = .5) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(
+    x = NULL,
+    y = "Percent",
+    title = "Permits Issued Per 1,000 ft Cell Per Year in Philadelphia Between 2018-2025"
+  ) +
+  theme_minimal()
+histogram_permits
+## training data permits map ##
+
+# ## COUNT VERSION ##
+# 
+# train_permits_count <- fishnet %>%
+#   left_join(train, by = "cell_id") %>%
+#   ggplot() +
+#   geom_sf(aes(fill = permits), color = NA) +
+#   scale_fill_viridis_c(
+#     option = "magma",
+#     name = "Permits",
+#     labels = scales::label_comma()
+#   ) +
+#   labs(
+#     title = "New Construction Permits per Cell",
+#     subtitle = "Training data, 2018-2022"
+#   ) +
+#   theme_minimal() +
+#   theme(
+#     axis.title = element_blank(),
+#     axis.text = element_blank(),
+#     axis.ticks = element_blank(),
+#     panel.grid = element_blank(),
+#     plot.title = element_text(face = "bold", size = 14),
+#     legend.position = "right"
+#   )
+# train_permits_count
+
+## CATEGORICAL ##
+
+train_permits_categorical <- fishnet %>%
+  left_join(
+    train %>%
+      mutate(permit_group = case_when(
+        permits == 0 ~ "0",
+        permits == 1 ~ "1",
+        permits <= 5 ~ "2-5",
+        permits <= 20 ~ "6-20",
+        TRUE ~ "21+"
+      ),
+      permit_group = factor(permit_group, levels = c("0", "1", "2-5", "6-20", "21+")
+)),
+    by = "cell_id"
+  ) %>%
+  ggplot() +
+  geom_sf(aes(fill = permit_group), color = NA) +
+  scale_fill_viridis_d(
+    option = "magma",
+    name = "Permits",
+    na.value = "grey90",
+    drop = FALSE
+  ) +
+  labs(
+    title = "New Construction Permits per Cell",
+    subtitle = "Training data, 2018-2022"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.title = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "right"
+  )
+train_permits_categorical
+## testing data permits map ##
+
+# ## COUNT ##
+# 
+# test_permits_count <- fishnet %>%
+#   left_join(test, by = "cell_id") %>%
+#   ggplot() +
+#   geom_sf(aes(fill = permits), color = NA) +
+#   scale_fill_viridis_c(
+#     option = "magma",
+#     name = "Permits",
+#     labels = scales::label_comma()
+#   ) +
+#   labs(
+#     title = "New Construction Permits per Cell",
+#     subtitle = "Testing data, 2023-2025"
+#   ) +
+#   theme_minimal() +
+#   theme(
+#     axis.title = element_blank(),
+#     axis.text = element_blank(),
+#     axis.ticks = element_blank(),
+#     panel.grid = element_blank(),
+#     plot.title = element_text(face = "bold", size = 14),
+#     legend.position = "right"
+#   )
+# test_permits_count
+
+## CATEGORICAL ##
+
+train_permits_categorical <- fishnet %>%
+  left_join(
+    test %>%
+      mutate(permit_group = case_when(
+        permits == 0 ~ "0",
+        permits == 1 ~ "1",
+        permits <= 5 ~ "2-5",
+        permits <= 20 ~ "6-20",
+        TRUE ~ "21+"
+      ),
+      permit_group = factor(permit_group, levels = c("0", "1", "2-5", "6-20", "21+")
+)),
+    by = "cell_id"
+  ) %>%
+  ggplot() +
+  geom_sf(aes(fill = permit_group), color = NA) +
+  scale_fill_viridis_d(
+    option = "magma",
+    name = "Permits",
+    na.value = "grey90",
+    drop = FALSE
+  ) +
+  labs(
+    title = "New Construction Permits per Cell",
+    subtitle = "Testing data, 2023-2025"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.title = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "right"
+  )
+train_permits_categorical
+
+## ACS scatterplots ##
+ 
+# permits last 3 years #
+
+acs_plots_permits <- model_panel %>%
+  pivot_longer(
+    cols = c("white_share", "renter_share", "pop_dens", "med_inc"),
+    names_to = "variable", 
+    values_to = "value") %>%
+  mutate(variable = case_when(
+    variable == "white_share" ~ "% White",
+    variable == "renter_share" ~ "% Renters",
+    variable == "pop_dens" ~ "Population Density", 
+    variable == "med_inc" ~ "Median Income ($)"
+  )) %>%
+  ggplot(aes(x=value, y = permits_nbr_avg_last3yr)) +
+  geom_point(alpha = 0.5) +
+  labs(title = "Predictors of Development Demand and Average Permits Issued",
+       subtitle = "ACS variables for development demand by average number of permits in the past three years",
+       x = NULL,
+       y = NULL) +
+  facet_wrap(~variable, scales = "free") + 
+  geom_smooth(method = "lm", se = FALSE, color = "red") + 
+  theme_minimal()
+acs_plots_permits 
+# company buys #
+
+acs_plots_companybuys <- model_panel %>%
+  pivot_longer(
+    cols = c("white_share", "renter_share", "pop_dens", "med_inc"),
+    names_to = "variable", 
+    values_to = "value") %>%
+  mutate(variable = case_when(
+    variable == "white_share" ~ "% White",
+    variable == "renter_share" ~ "% Renters",
+    variable == "pop_dens" ~ "Population Density", 
+    variable == "med_inc" ~ "Median Income ($)"
+  )) %>%
+  ggplot(aes(x=value, y = company_buys)) +
+  geom_point(alpha = 0.5) +
+  labs(title = "Predictors of Development Demand and Number of Company Buys",
+       subtitle = "ACS variables for development demand by the number of campany buys per cell per year",
+       x = NULL,
+       y = NULL) +
+  facet_wrap(~variable, scales = "free") + 
+  geom_smooth(method = "lm", se = FALSE, color = "red") + 
+  theme_minimal()
+acs_plots_companybuys
+# flips #
+
+acs_plots_houseflips <- model_panel %>%
+  pivot_longer(
+    cols = c("white_share", "renter_share", "pop_dens", "med_inc"),
+    names_to = "variable", 
+    values_to = "value") %>%
+  mutate(variable = case_when(
+    variable == "white_share" ~ "% White",
+    variable == "renter_share" ~ "% Renters",
+    variable == "pop_dens" ~ "Population Density", 
+    variable == "med_inc" ~ "Median Income ($)"
+  )) %>%
+  ggplot(aes(x=value, y = company_buys)) +
+  geom_point(alpha = 0.5) +
+  labs(title = "Predictors of Development Demand and Number of House Flips",
+       subtitle = "ACS variables for development demand by the number of house flips per cell per year",
+       x = NULL,
+       y = NULL) +
+  facet_wrap(~variable, scales = "free") + 
+  geom_smooth(method = "lm", se = FALSE, color = "red") + 
+  theme_minimal()
+acs_plots_houseflips
+
+```
+
+----------------------------------------------------------------------
+
+# Part 4: Model log
+
+We add one group of features at a time and keep only if it improves
+test performance. We also evaluate the strength of each model on
+difficult-to-predict cells (where there was no recent construction).
+
+Note: Because of the overdispersion we observed in EDA, we tried a
+negative binomial model first, but it failed to converge and had a
+much higher test error than Poisson, so we kept Poisson.
+
+```{r}
+#| label: p4-model-log
+
+# test cells w/ no new construction in the 3 prior years (hardest to predict)
+no_prior <- test %>% filter(permits_last3yr == 0)
+#nrow(no_prior) # 10505 of 12675 test cell-years
+
+# init model log
+model_log <- tibble(model = character(), 
+                    added = character(),
+                    test_mae = numeric(), 
+                    test_rmse = numeric(),
+                    top10_all = numeric(),
+                    top10_no_prior = numeric(), 
+                    notes = character())
+
+# fit on train + eval on test
+add_entry <- function(formula, name, added, notes) {
+  
+  fit <- glm(formula, family = poisson, data = train)
+  pred_test  <- predict(fit, newdata = test,  type = "response")
+  pred_no_prior <- predict(fit, newdata = no_prior, type = "response")
+
+  model_log %>%
+    add_row(model = name, 
+            added = added,
+            test_mae = mae(test$permits, pred_test),
+            test_rmse = rmse(test$permits, pred_test),
+            # wk 9- how much of the actual new construction did the model catch
+            # actual permits in top 10% of ranked cells, divided by all actual permits in cells
+            # random guess would give 0.1
+            top10_all = capture_top(pred_test, test$permits, 0.10),
+            top10_no_prior = capture_top(pred_no_prior, no_prior$permits, 0.10),
+            notes = notes)
+}
+
+
+# m1: cell's recent history
+# flag for 2021 (spike for tax abatement deadline)
+# flag for 2022 onward (dropoff in permits)
+f1 <- permits ~ log1p(permits_lastyr) + I(year == 2021) + I(year >= 2022)
+model_log <- add_entry(f1, "m1", 
+                       "baseline: cell history", 
+                       "last year's permits + 2021 spike flags")
+#model_log
+
+# m2: add spatial lag
+# Note: We also tested kNN distance to recent permits along with the 
+# spatial lag originally, but it didn't improve overall accuracy and lowered 
+# "no_prior"-cell capture by about 33% so was removed from workflow.
+f2 <- update(f1, . ~ . + log1p(permits_nbr_avg_last3yr))
+model_log <- add_entry(f2, "m2", 
+                       "+ nearby development", 
+                       "nbr avg (spatial lag)")
+# model_log
+
+# m3: add home sales signals
+f3 <- update(f2, . ~ . + 
+               log1p(sales_last3yr) +
+               log1p(company_buys_last3yr) + 
+               log1p(flips_last3yr))
+model_log <- add_entry(f3, "m3", 
+                       "+ sales signals", 
+                       "sales, company buys, flips")
+# model_log
+
+# m4: add ACS : renters, log income, log pop density, race
+f4 <- update(f3, . ~ . + 
+               renter_share + 
+               log(med_inc) + 
+               log1p(pop_dens / 1000) + 
+               white_share + 
+               black_share)
+model_log <- add_entry(f4, "m4", 
+                       "+ ACS demos", 
+                       "almost no improvement - drop")
+# model_log
+
+# m5: drop ACS, add zoning 3-yr lag
+f5 <- update(f3, . ~ . + log1p(zoning_last3yr))
+model_log <- add_entry(f5, "m5", 
+                       "- ACS + zoning", 
+                       "zoning approvals for new development")
+#model_log
+
+# m6: add neighborhood fixed effects
+f6 <- update(f5, . ~ . + factor(nhood))
+model_log <- add_entry(f6, "m6", "+ neighborhood FE", "no improvement - drop")
+model_log
+
+
+# FINAL MODEL
+f_final <- f5
+fit_final <- glm(f_final, family = poisson, data = train)
+
+#wk9 check
+# coefficients as multipliers on expected permits
+tibble(term = names(coef(fit_final)),
+       beta = coef(fit_final),
+       exp_beta = exp(coef(fit_final))) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+# zoning last 3 yrs strongest effect @ 2.500
+# 2021 boosts permit estimate by 1.46x
+# post-2021 drops permit estimate by 55%
+# sales almost no effect at all. same-cell permit lag (baseline) also minor
+```
+
+Our final model includes a 1-year cell-level lag for permits, 3-year
+lags for home sales, private purchases, flips, and zoning permits, a
+spatial feature which averages the permit count among a cell's
+immediate neighbors in the prior 3 years, and indicators for 2021 and
+post-2021 observations (to flag a spike in permitting ahead of 2021's
+tax abatement deadline and subsequent permitting dropoff).
+
+We find that zoning approvals are the strongest predictor, followed by
+nearby development and private/company purchases in a cell.
+
+----------------------------------------------------------------------
+
+# Part 5: Model errors
+
+Checking our final model against our baseline on the 2023-2025 test
+set.
+
+## 5A. ROC Curve
+
+The final model (AUC = 0.91) ranks cells far better than the baseline
+(AUC = 0.69). We see a straight line segment in the baseline's curve
+which stems from the difficult-to-predict cells with no recent
+permits; the final model is able to rank these much better using
+nearby activity and zoning.
+
+```{r}
+#| label: p5a-roc-curve
+
+# predictions on test set from baseline + final model
+fit_base <- glm(f1, family = poisson, data = train)
+
+test_errors <- test %>%
+  mutate(pred_base  = predict(fit_base,  newdata = test, type = "response"),
+         pred_final = predict(fit_final, newdata = test, type = "response"),
+         # error = actual - predicted
+         # positive = model under-predicted
+         err_base  = permits - pred_base,
+         err_final = permits - pred_final)
+
+# ROC curve
+roc_base  <- roc(as.integer(test_errors$permits > 0), 
+                       test_errors$pred_base,  quiet = TRUE)
+roc_final <- roc(as.integer(test_errors$permits > 0), 
+                       test_errors$pred_final, quiet = TRUE)
+
+# plot both curves on top
+plot(roc_final, col = "darkgreen", asp = NA, 
+     legacy.axes = TRUE,, # Claude gave me this edit
+     xlab = "False positive rate",
+     ylab = "True positive rate",
+     main = "ROC: baseline vs final model")
+plot(roc_base, col = "gray40", add = TRUE)
+
+auc(roc_base)
+auc(roc_final)
+
+```
+
+## 5B Residual maps: baseline vs. final model
+
+The final model's errors are smaller and more balanced than the
+baseline model which tended to under-predict heavily. The remaining
+misses are more scattered in the final model.
+
+```{r}
+#| label: p5b-residual-maps
+
+# baseline vs. final residual map
+# avg error per cell across the 3 test years 
+cell_errors <- test_errors %>%
+  group_by(cell_id) %>%
+  summarize(err_base  = mean(err_base),
+            err_final = mean(err_final)) %>%
+  arrange(cell_id) # same order as lw, enforce for morans i
+
+# group errors into bins so outliers don't dominate scale
+bin_levels <- c("Over by 2+", "Over by 0.5-2", "Within 0.5",
+                "Under by 0.5-2", "Under by 2+")
+
+bin_error <- function(e) {
+  factor(case_when(e <= -2  ~ "Over by 2+",
+                   e < -0.5 ~ "Over by 0.5-2",
+                   e <= 0.5 ~ "Within 0.5",
+                   e < 2    ~ "Under by 0.5-2",
+                   TRUE     ~ "Under by 2+"),
+         levels = bin_levels)
+}
+
+# assign to both fits
+error_map <- fishnet %>% 
+  left_join(cell_errors, by = "cell_id") %>%
+  mutate(bin_base = bin_error(err_base),
+         bin_final = bin_error(err_final))
+
+
+# bin colors, blue = over pred, red = under pred
+bin_colors <- c("royalblue", "lightblue", "gray95", "pink", "firebrick")
+
+p_base <- ggplot(error_map) + 
+  geom_sf(aes(fill = bin_base), color = NA) +
+  scale_fill_manual(values = bin_colors, 
+                    drop = FALSE, 
+                    name = "Avg error") +
+  labs(title = "Baseline (m1)") + 
+  theme_void()
+
+p_final <- ggplot(error_map) + 
+  geom_sf(aes(fill = bin_final), color = NA) +
+  scale_fill_manual(values = bin_colors, 
+                    drop = FALSE, 
+                    name = "Avg error") +
+  labs(title = "Final (m5)") + 
+  theme_void()
+
+p_base + p_final + 
+  plot_layout(guides = "collect") + # one shared legend
+  plot_annotation(title = "Average error per cell, test years 2023-2025",
+                  subtitle = "Red = more actual permits than predicted, Blue = fewer actual permits than predicted")
+
+```
+
+## 5C. Moran's I error clustering
+
+We see far less error clustering in our final model; Moran's I drops
+from 0.24 to 0.08.
+
+```{r}
+#| label: p5c-morans-i
+
+moran.mc(cell_errors$err_base,  lw, nsim = 499)
+moran.mc(cell_errors$err_final, lw, nsim = 499)
+
+```
+
+## 5D. Where the model misses
+
+
+```{r}
+#| label: p5d-morans-i
+test_errors %>%
+  group_by(year) %>%
+  summarize(actual = sum(permits),
+            predicted = round(sum(pred_final)))
+```
+
+**By year**: Predicted totals fell while actual permits rose, likely due
+to the spike in permitting in 2021 ahead of a tax abatement deadline.
+Because the model underpredicts volume, we use it to rank locations
+instead of to produce precise permit counts.
+
+
+```{r}
+test_errors %>%
+  arrange(desc(abs(err_final))) %>%
+  select(cell_id, nhood, year, permits, pred_final, err_final) %>%
+  head(10)
+```
+
+**By cell**: The largest errors are single cells with large projects,
+which our model based on prior activity couldn't anticipate.
+
+
+```{r}
+test_errors %>%
+  mutate(flagged = pred_final >= quantile(pred_final, 0.90)) %>%
+  group_by(flagged) %>%
+  summarize(actual = sum(permits),
+            predicted = round(sum(pred_final)),
+            mae = round(mean(abs(err_final)), 3))
+```
+
+**Top 10% vs the rest**: The model's top 10% of cell-years held 77% of
+actual permits, even though it under-predicts the count in developing
+cells.
+
+## 5E. Errors by group
+
+We group cells by the majority race of their tract in the 2019 ACS and
+compare bias (whether the model gets the amount of development
+correct) and sensitivity (whether its top 10% ranking catches where
+development actually happens).
+
+Evaluating the predicted permit count in each group, we see the model
+is almost exactly correct in majority-white areas (+1%) and areas with
+no white or Black majority (-3%) but it underpredicts development in
+majority-Black areas by 34%.
+
+```{r}
+#| label: p5e-errors-by-race
+# Where do we get most errors wrong / who is affected
+test_errors %>%
+  mutate(group = case_when(no_residents ~ "No residents",
+                           white_share > 0.5 ~ "Majority white",
+                           black_share > 0.5 ~ "Majority Black",
+                           TRUE ~ "No white or Black majority")) %>%
+  group_by(group) %>%
+  summarize(actual = sum(permits),
+            predicted = round(sum(pred_final)),
+            # used Claude for help on this
+            pct_bias = round((predicted / actual - 1) * 100), 
+            mae = round(mean(abs(err_final)), 3),
+            .groups = "drop")
+```
+
+Evaluating the ranking across groups, among cell-years with any
+construction, the model flagged 68% correctly in majority-Black areas,
+72% in areas with no majority, and 55% in majority-white areas.
+
+```{r}
+test_errors %>%
+  mutate(group = case_when(no_residents ~ "No residents",
+                           white_share > 0.5 ~ "Majority white",
+                           black_share > 0.5 ~ "Majority Black",
+                           TRUE ~ "No majority"),
+         # flag1 = cell-year is in model's top 10% of cell-years' devpmt pressure
+         flag_top = as.integer(pred_final >= quantile(pred_final, 0.90)),
+         # flag2 = there was at least 1 permit there in reality
+         got_permits = as.integer(permits > 0)) %>%
+  # majority race
+  group_by(group) %>%
+  # sens = flag1 & flag2 / (all permits found)
+  summarize(sensitivity = round(sum(flag_top == 1 & got_permits == 1) / 
+                                  sum(got_permits == 1), 3),
+            # false neg = not in top 10% from model but did have a permit
+            fnr = round(sum(flag_top == 0 & got_permits == 1) / 
+                          sum(got_permits == 1), 3), # missed
+            .groups = "drop")
+```
+
+Because we choose to output rankings rather than predicted counts, the
+under-counting in majority-Black neighborhoods actually doesn't lead
+to under-ranking. The ranked output correctly captures 67% of
+cell-years with construction in its top-10% group, while actually
+missing more construction in majority-white areas (55% correctly
+flagged).
+
+### Limitations
+
+Our final model:
+
+- Under-predicts total counts by about 1/3, so we use it to rank cells
+  rather than to produce precise permit count estimates.
+- Misses large one-off projects.
+- Ranks majority-white areas more poorly than other areas, which could
+  mean they get less (potentially necessary) attention/resources.
+- Predicts new construction rather than displacement directly; future
+  work could focus on establishing a stronger metric for displacement
+  risk (which is work we begin below).
+
+### Safeguards
+
+- Use this as an early-warning ranking and confirm with other data or
+  qualitative background before acting upon outputs.
+- The model should be re-fit and re-checked for accuracy and bias
+  across demographic groups regularly.
+
+----------------------------------------------------------------------
+
+# Part 6: 2026 forecast, displacement risk, advice for city
+
+## 6A. Forecast and risk score
+
+We refit the final model on all of 2018-2025, predict 2026, and flag
+the cells in the top 10% of predicted permit count as high-pressure.
+We also build a displacement risk score for each cell using the 2024
+ACS 5-year survey, which combines the most recent estimates of renter
+share, low-income share, population density, and severe rent burden.
+The cells with scores in the top 25% on this metric are what we
+consider "high-risk" for displacement.
+
+```{r}
+#| label: p6-forecast-and-recs
+
+## refit final model on all known years (2018-2025) ##
+fit_2026 <- glm(f_final, family = poisson, 
+                data = model_panel %>% filter(year <= 2025))
+
+## predict 2026 for every cell, save as a new column ##
+forecast <- forecast %>%
+  mutate(pred_2026 = predict(fit_2026, newdata = forecast, type = "response"))
+
+## re-categorize predicted 2026 values into categories ##
+
+forecast <- forecast %>%
+  mutate(permit_category = ifelse(pred_2026 > quantile(pred_2026, .90), 1, 0))
+
+mean(forecast$permit_category)
+
+
+## get most recent ACS data from 2024 ##
+acs24 <- get_acs(
+  geography = "tract", state = "PA", county = "Philadelphia",
+
+  variables = c(pop = "B01003_001",
+                occ_total = "B25003_001",
+                occ_renter = "B25003_003",
+                med_inc = "B19013_001",
+                # HCB refers to severe housing cost burden, or 50% + to housing #
+                # this specifically looks a rent cost burden #
+                hcb_50plus = "B25070_010",
+                total_rent_units = "B25070_001"),
+  year = 2024, #latest
+  survey = "acs5", 
+  output = "wide", 
+  geometry = TRUE
+  ) %>%
+  
+  st_transform(crs_phl) %>%
+  mutate(renter_share = occ_renterE / occ_totalE,
+         pop_dens = popE / (as.numeric(st_area(.)) / 5280^2),
+         hcb_HH_rate = hcb_50plusE/total_rent_unitsE)
+
+
+## spatially join back to fishnet grid ##
+
+cell_acs24 <- centroids %>%
+  st_join(acs24 %>% select(renter_share, med_incE, pop_dens, hcb_HH_rate),
+          join = st_within) %>%
+  rename(med_inc = med_incE)
+# same fill steps from above/A5, find tract @ center and fill NA -> med
+for (column in c("renter_share", "med_inc", "hcb_HH_rate")) {
+  is_missing <- is.na(cell_acs24[[column]])
+  cell_acs24[[column]][is_missing] <- median(cell_acs24[[column]], na.rm = TRUE)
+}
+
+# cell didn't match to tract, assume no pop
+cell_acs24$pop_dens[is.na(cell_acs24$pop_dens)] <- 0
+
+cell_acs24 <- st_drop_geometry(cell_acs24)
+
+# drop the 2019 ACS columns to replace w/2024 ones
+forecast_final <- forecast %>%
+  select(-renter_share, -med_inc, -pop_dens) %>%
+  left_join(cell_acs24, by = "cell_id") %>%
+  filter(!no_residents) # no residents no displacemt
+
+## create displacement risk score ##
+
+scaler <- function(x) {
+  (x - min(x, na.rm = TRUE)) / (max(x, na.rm = TRUE) - min(x, na.rm = TRUE))
+}
+
+forecast_final <- forecast_final %>%
+  mutate(renter_share_x = scaler(renter_share), # high rentership = high risk
+         median_income_x = 1- scaler(med_inc), # flip: low inc = high risk
+         pop_dens_x = scaler(pop_dens), # high dens = high risk
+         hcb_HH_rate_x = scaler(hcb_HH_rate), # high HCB = high risk
+         displacement_risk = (.25 * renter_share_x) + 
+           (.25 * median_income_x) + 
+           (.25 * pop_dens_x) +
+           (.25 * hcb_HH_rate_x),
+         risk_category = case_when(
+           displacement_risk <= quantile(displacement_risk, .25, na.rm = TRUE) ~ "Low Risk",
+           displacement_risk > quantile(displacement_risk, .25, na.rm = TRUE) & displacement_risk < quantile(displacement_risk, .75, na.rm = TRUE) ~ "Moderate Risk",
+           displacement_risk >= quantile(displacement_risk, .75, na.rm = TRUE) ~ "High Risk",
+         ))
+
+## filter to high displacement and high predicted development areas ##
+
+priority_cells <- forecast_final %>%
+  filter(risk_category == "High Risk" & permit_category==1)
+
+## what neighborhood are most risk cells in ##
+
+priority_cells %>%
+  group_by(nhood) %>% 
+  summarise(count = n()) %>%
+  arrange(desc(count))
+
+## pull vacant property data ##
+
+vacant <- st_read(
+  "https://hub.arcgis.com/api/v3/datasets/b990222a527849229b4192feb4c42dc0_0/downloads/data?format=geojson&spatialRefId=4326&where=1%3D1"
+) %>%
+  st_transform(crs_phl)
+
+## join to nearest vacant property and indicate distance ##
+
+priority_cells_geo <- centroids %>% 
+  right_join(priority_cells, by = "cell_id") 
+
+nearest_vacant <- st_nearest_feature(priority_cells_geo, vacant)
+
+priority_cells_with_properties <- priority_cells_geo %>%
+  bind_cols(
+    vacant[nearest_vacant,] %>%
+      st_drop_geometry() %>%
+      rename_with(~ paste0("vacant_", .x))
+  ) %>%
+  mutate(vacant_distance = as.numeric(
+    st_distance(
+      st_geometry(priority_cells_geo),
+      st_geometry(vacant)[nearest_vacant,],
+      by_element = TRUE
+    )
+  )
+  )
+
+#### determine top priority properties ##
+
+priority_cells_with_properties %>%
+  group_by(vacant_address) %>%
+  summarise(count = n()) %>%
+  st_drop_geometry() %>%
+  arrange(desc(count)) %>% 
+  head(5)
+
+
+```
+
+## 6B. Investigating 2026 cell categorizations
+
+The areas in red are where the city should focus, since high predicted
+development pressure and high estimated displacement risk overlap.
+
+```{r}
+# priority cells investigation
+# each cell: pressure only / risk only / both /neither
+overlay_map <- fishnet %>%
+  left_join(forecast_final %>% 
+              select(cell_id, permit_category, risk_category), 
+            by = "cell_id") %>%
+  mutate(overlay = case_when(
+    is.na(risk_category) ~ "No residents", # filtered out of forecast_final
+    permit_category == 1 & risk_category == "High Risk" ~ "Priority: high pressure + high risk",
+    permit_category == 1 ~ "High pressure only",
+    risk_category == "High Risk" ~ "High risk only",
+    TRUE ~ "Neither"),
+    overlay = factor(overlay, levels = c("Priority: high pressure + high risk",
+                                         "High pressure only",
+                                         "High risk only",
+                                         "Neither",
+                                         "No residents")))
+
+ggplot(overlay_map) +
+  geom_sf(aes(fill = overlay), color = NA) +
+  # neighborhood outlines for orientation
+  geom_sf(data = hoods, fill = NA, color = "gray60", linewidth = 0.1) +
+  scale_fill_manual(values = c("Priority: high pressure + high risk" = "red3",
+                               "High pressure only" = "orange",
+                               "High risk only" = "lightblue",
+                               "Neither" = "gray95",
+                               "No residents" = "gray95"), 
+                    # drop "no residents" from legend
+                    breaks = c("Priority: high pressure + high risk",
+                               "High pressure only",
+                               "High risk only",
+                               "Neither"),
+                    name = NULL, drop = FALSE) +
+  labs(title = "Where 2026 development pressure meets displacement risk",
+       subtitle = "High pressure = top 10% of predicted 2026 permits; high risk = top 25% of risk score") +
+  theme_void()
+
+
+# 10 neighborhoods with the most priority cells
+# Where the city should focus
+forecast_final %>%
+  filter(permit_category == 1, risk_category == "High Risk") %>%
+  count(nhood, sort = TRUE) %>%
+  head(10)
+
+# 10 neighborhoods with the most high pressure/low risk cells
+# Where we do not deem population as highly vulnerable
+forecast_final %>%
+  filter(permit_category == 1, risk_category != "High Risk") %>%
+  count(nhood, sort = TRUE) %>%
+  head(10)
+```
+
+## 6C. Check performance on held-out 2026 data
+
+As a final check, we compare our 2026 predictions to the actual data
+available so far (through Dec. 9). We see similar trends to our model
+evaluation on the test data, which suggests our model holds up, even
+never having seen the 2026 data.
+
+```{r}
+## check 2026 forecast against permits issued so far ##
+# pull 2026 data
+permit_raw_2026 <- carto_get(
+  "SELECT the_geom, permittype, typeofwork, permitissuedate
+   FROM permits
+   WHERE permitissuedate >= '2026-01-01' AND permitissuedate < '2027-01-01'
+     AND (permittype = 'BP_NEWCNST'
+          OR (permittype IN ('Building', 'Residential Building')
+              AND typeofwork IN ('New Construction',
+                                 'New Construction (Stand Alone)',
+                                 'New Construction (Shell Only)')))")
+
+range(to_date(permit_raw_2026$permitissuedate))
+# permits are basically up to date for 2026
+
+# same steps as part 2, drop no-location, assign to cells, count per cell
+actual_2026 <- permit_raw_2026 %>%
+  filter(!st_is_empty(.)) %>%
+  st_transform(crs_phl) %>%
+  st_join(fishnet, join = st_within) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(cell_id)) %>%
+  count(cell_id, name = "permits_2026")
+
+# attach to forecast df
+forecast_check <- forecast %>%
+  select(cell_id, pred_2026) %>%
+  left_join(actual_2026, by = "cell_id") %>%
+  mutate(permits_2026 = replace_na(permits_2026, 0))
+
+# actual total so far vs predicted total
+c(actual = sum(forecast_check$permits_2026), 
+  predicted = round(sum(forecast_check$pred_2026)))
+
+# share of 2026 permits that fall in the model's top 10% of cells
+capture_top(forecast_check$pred_2026, forecast_check$permits_2026, 0.10)
+
+## map: 2026 forecast vs permits issued so far ##
+check_map <- fishnet %>%
+  left_join(forecast_check, by = "cell_id") %>%
+  mutate(flagged = pred_2026 >= quantile(pred_2026, 0.90, na.rm = TRUE),
+         got_permits = permits_2026 > 0,
+         result = case_when(
+           flagged & got_permits ~ "True positive",
+           !flagged & got_permits ~ "False negative",
+           flagged & !got_permits ~ "False positive (to date)",
+           TRUE ~ "True negative"),
+         result = factor(result, 
+                         levels = c("True positive",
+                                    "False positive (to date)",
+                                    "False negative",
+                                    "True negative")))
+
+ggplot(check_map) +
+  geom_sf(aes(fill = result), color = NA) +
+  geom_sf(data = hoods, fill = NA, color = "gray60", linewidth = 0.1) +
+  scale_fill_manual(values = c("True positive" = "darkgreen",
+                               "False positive (to date)" = "lightgreen",
+                               "False negative" = "magenta",
+                               "True negative" = "gray95"),
+                    name = NULL) +
+  labs(title = "Predicted vs. actual permits so far, on the held-out 2026 set",
+       subtitle = "Permits issued through Dec 9, 2026\n74% were captured in the model's top-ranked 10% of cells") +
+  theme_void()
+
+```
+
+----------------------------------------------------------------------
+
+# Part 7: Conclusion
+
+Our modeling consistently identified the small share of the city where
+most new construction lands. Our final Poisson regression's top 10% of
+ranked cells captured about 75% of new permits, compared with 10% by
+chance and 58% using past permit history alone. Zoning approvals were
+the strongest predictor, and served as an early indication of incoming
+development in places with no recent construction or other signals.
+
+When we combine our predicted development pressure with estimates of
+residents' displacement vulnerability, we see that the most at-risk
+places are on the edges of the city's busiest development areas. We
+predict construction is growing here, and expanding into neighborhoods
+with more renters, lower income, and higher rent burdens. Our tool
+gives the city warnings in advance, so that they can act before
+residents are displaced instead of afterwards.
+
+Our model is a strong starting point for the city, but it has some
+limits. It ranks cells well, but under-counts total construction and
+misses large individual projects. Its errors also differ across
+neighborhoods, potentially under-prioritizing majority-white areas.
+Our results can help to show the city where to look more closely, and
+should be used alongisde other data and local assessments.
+
+Future work could:
+
+- Address the undercounting issue via more feature engineering or
+  working on different time windows/units.
+- Investigate why development in majority-white areas is challenging
+  for the model and address/correct this directly.
+- Evaluate whether displacement actually does occur over time in
+  high-pressure areas.
+- Confirm/identify more specific areas for city resource allocation by
+  bringing in additional data
+  - Continue working on the Land Bank and vacant property
+    analysis/mapping
+  - Measure rising costs at the cell level for residents who might be
+    facing increased rents or property tax burdens as their
+    neighborhoods see more development
+
+----------------------------------------------------------------------
+
+## Reflection
+
+### Contributions
+
+- **Katie** set up the script, built the data and model evaluation
+  pipelines, and wrote the conclusion.
+- **Talyah** conducted the EDA, built the displacement risk score,
+  and identified the areas of the city that need the most attention.
+- **Maya** created the presentation and researched the potential policy applications for our model
+- **Yuqi** wrote the executive summary
+
+### AI statement
+
+We used AI tools to help:
+
+- write the SQL queries and tagging logic for the city's permit data
+- build plots/maps
+- debug code errors
+- create a presentation template
+- with guidance on establishing the team repo.
