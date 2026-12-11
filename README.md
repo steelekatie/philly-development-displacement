@@ -2,9 +2,9 @@
 
 Predicting where new construction is heading in Philadelphia, and where it overlaps with displacement risk. 
 
-Final project for **MUSA 5080: Public Policy Analytics** at Penn.
+Final project for **MUSA 5080: Public Policy Analytics** at Penn; [see the full report here](https://steelekatie.github.io/philly-development-displacement/).
 
-By **Katie Steele**, **Talyah Pierce**, **Maya Lis**, and **Yuqi Zhang**.
+By **Katie Steele**, **Talyah Pierce**, **Maya Lis**, and **Yuqi Zhang**
 
 ## Summary
 We built a model that ranks 1,000-foot grid cells across Philadelphia by expected new construction permits, then combined it with a displacement risk score to find where development pressure overlaps with vulnerable residents.
