@@ -2,7 +2,7 @@
 
 Predicting where new construction is heading in Philadelphia, and where it overlaps with displacement risk. 
 
-Final project for **MUSA 5080: Public Policy Analytics** at Penn; [see the full report here](https://steelekatie.github.io/philly-development-displacement/){target="_blank"}.
+Final project for **MUSA 5080: Public Policy Analytics** at Penn; [see the full report here](https://steelekatie.github.io/philly-development-displacement/).
 
 By **Katie Steele**, **Talyah Pierce**, **Maya Lis**, and **Yuqi Zhang**
 
